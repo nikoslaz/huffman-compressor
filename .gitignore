@@ -1,0 +1,15 @@
+# Build output
+build/
+cmake-build-*/
+
+# Compressed files and test output
+*.huff
+*.out
+
+# Large test data
+big*.txt
+
+# OS / editor files
+.DS_Store
+.vscode/
+.idea/

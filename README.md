@@ -32,6 +32,8 @@ The build is optimized (`Release`) by default.
 ./huff d <input> <output> [-v]    decompress
 ```
 
+- `HUFF_THREADS=<n>` (environment variable) sets the number of threads. By default
+  the program uses one thread per hardware thread.
 - `-v` prints details: byte counts, the code of every byte, and the total number of bits.
 - The exit code is `0` on success and `1` on any error (missing file, not a valid
   `.huff` file, truncated file, wrong arguments).
@@ -48,6 +50,7 @@ bytes and long codes to rare bytes**, so the file gets smaller.
 3. **Read the codes** from the tree: going left adds a `0`, going right adds a
    `1`. The path to a leaf is that byte's code.
 4. **Write** the header, then the codes of all the bytes, packed 8 bits at a time.
+   The data is split into 1 MiB chunks that are coded independently.
 5. **Decompress** by rebuilding the same tree from the header and walking it bit
    by bit: at a leaf, write the byte and start again from the root.
 
@@ -67,20 +70,46 @@ Example for `aaaabbc` (counts `a=4, b=2, c=1`):
 
 | Part | Size | Content |
 |---|---|---|
-| Magic number | 4 bytes | `HUF1` (the `1` is the format version) |
+| Magic number | 4 bytes | `HUF2` (the `2` is the format version) |
 | Original size | 8 bytes | number of bytes in the original file |
+| Chunk size | 4 bytes | bytes of original data per chunk (1 MiB) |
 | Distinct bytes | 2 bytes | how many different byte values are used |
 | Table | 9 bytes each | the byte value (1 byte) and its count (8 bytes) |
-| Data | rest | the codes, packed into bytes; the last byte is padded with zeros |
+| Chunk index | 4 bytes per chunk | the compressed size of every chunk |
+| Data | rest | the chunks, one after the other |
 
-The decoder uses the original size to ignore the padding. A file that is empty
-or has only one distinct byte needs no data section: the header says everything.
+Every chunk starts at the root of the tree and its last byte is padded with
+zeros, so chunks do not depend on each other. That is what lets them be encoded
+and decoded in parallel: the index tells each thread where its chunks start.
+The decoder uses the original size to know how many bytes each chunk holds and
+to ignore the padding. A file that is empty or has only one distinct byte needs
+no data section: the header says everything.
+
+## Threads
+
+The work is split over threads in all three phases:
+
+- **Counting:** each thread opens the input itself and counts the byte values of
+  its own chunks into a private array. The arrays are added together at the end.
+- **Encoding:** each thread encodes its own chunks (chunk `i` goes to thread
+  `i % workers`) into a separate buffer. The main thread writes the buffers in
+  order.
+- **Decoding:** each thread reads its own compressed chunks, decodes them, and
+  writes them to the right position of the output file.
+
+Threads never write to the same memory (every chunk has its own buffer, and
+every thread has its own flag and its own file streams), so no locks are
+needed. The output does not depend on the number of threads: compressing with 1
+or with 8 threads gives byte-identical files.
 
 ## Results
 
-Measured on a Linux ARM64 virtual machine (4 cores, g++ 11.4, `-O3`), best of 3 runs.
-Every file was decompressed and compared with the original (`cmp`): all identical.
-`gzip -6` is shown only for context.
+Compression ratios, measured with the earlier single-threaded `HUF1` format on a
+Linux ARM64 virtual machine (4 cores, g++ 11.4, `-O3`). The current `HUF2` format
+adds 4 bytes to the header plus 4 bytes per MiB of data, so sizes differ by a few
+bytes (an empty file is now 18 bytes and a 1-byte file 27). Every file was
+decompressed and compared with the original (`cmp`): all identical. `gzip -6` is
+shown only for context.
 
 | File | Original | Huffman | Saved | gzip -6 saved |
 |---|---:|---:|---:|---:|
@@ -93,12 +122,23 @@ Every file was decompressed and compared with the original (`cmp`): all identica
 | Empty file | 0 | 14 | n/a | n/a |
 | 1 byte | 1 | 23 | -2200% | -2000% |
 
-Speed on the two large files:
+### Speed and threads
 
-| File | Compress | Decompress |
-|---|---:|---:|
-| English-like text (100 MB) | 0.47 s (223 MB/s) | 0.57 s (183 MB/s) |
-| Python source code (50 MB) | 0.31 s (159 MB/s) | 0.39 s (127 MB/s) |
+Measured with `./bench.sh` on a Mac with 10 cores (Apple silicon), best of 5
+runs, on a 500 MiB text-like input. The speedup is relative to 1 thread.
+
+| Threads | Compress | Speedup | Decompress | Speedup |
+|---:|---:|---:|---:|---:|
+| 1 | 2.47 s | 1.0x | 3.27 s | 1.0x |
+| 2 | 1.35 s | 1.8x | 1.74 s | 1.9x |
+| 4 | 0.76 s | 3.3x | 0.94 s | 3.5x |
+| 8 | 0.65 s | 3.8x | 0.69 s | 4.7x |
+
+At 8 threads that is about 800 MB/s to compress and 760 MB/s to decompress. The
+speedup is below the thread count because part of the work is still serial
+(opening files, writing the output) and because the machine has a mix of fast
+and slow cores. The input is highly repetitive text, so use these numbers to
+compare thread counts, not as absolute speeds on other kinds of data.
 
 How to read these numbers:
 
@@ -123,8 +163,9 @@ and `cmp file back`. The synthetic text is 100 MB of words picked at random from
 - **Edge cases:** empty files, files with a single distinct byte, truncated
   files, and files that aren't `.huff` files are handled and reported with a
   clear error.
-- **Block I/O.** The input is read in 64 KB blocks and the output is buffered.
-  This made compression about 3 times faster than reading byte by byte.
+- **Chunked I/O.** The input is read in 1 MiB chunks instead of byte by byte,
+  and each thread works on whole chunks. Memory use is about one chunk per thread
+  plus the compressed output.
 - **No memory leaks.** The tree is freed after use. The tests were also run with
   AddressSanitizer and UndefinedBehaviorSanitizer.
 - **Clear structure.** `huffman.hpp` only exposes `compress` and `decompress`;
@@ -138,8 +179,32 @@ and `cmp file back`. The synthetic text is 100 MB of words picked at random from
 
 Compresses and decompresses a set of files (empty, 1 byte, one distinct byte,
 two distinct bytes, small text, random data, zeros, all 256 byte values, a source
-file) and checks that each one is restored exactly. It also checks that error
-cases don't crash.
+file) and checks that each one is restored exactly. It also covers files right
+around the 1 MiB chunk boundary (one byte less, exact, one byte more, several
+chunks), checks that compressing twice gives identical output, and checks that
+error cases (missing files, non-`.huff` input, truncated input) don't crash.
+
+To test a specific number of threads, set the variable:
+
+```bash
+HUFF_THREADS=1 ./test.sh
+HUFF_THREADS=3 ./test.sh
+HUFF_THREADS=16 ./test.sh
+```
+
+The tests also passed with a ThreadSanitizer build (`-fsanitize=thread`), which
+reported no data races.
+
+## Benchmark
+
+```bash
+./bench.sh            # 300 MiB input, best of 3 runs per setting
+./bench.sh 500 5      # 500 MiB input, best of 5
+```
+
+Builds a large text-like input, then times compress and decompress with 1, 2, 4
+and 8 threads and prints the speedup. It also checks the round trip at every
+thread count.
 
 ## Limitations
 
@@ -148,7 +213,10 @@ cases don't crash.
 - **Two passes.** The input is read twice (count, then encode), so it must be a
   regular file. Reading from a pipe is not supported.
 - **Bit-by-bit decoding.** A table-driven decoder would be faster.
-- **Single-threaded**, and tested up to about 100 MB.
+- **Speedup is limited.** Threads help up to about 4x on 8 threads here; the
+  serial parts and the disk set the limit. Tested up to 500 MiB.
+- **Chunks cost a little space.** Each 1 MiB chunk is padded to a whole byte and
+  has a 4-byte index entry. Very small chunks would waste more.
 - **Byte order.** Numbers in the header are written in the machine's native byte
   order (little-endian on x86-64 and ARM), so files from a big-endian machine
   would not be readable.
@@ -158,7 +226,8 @@ cases don't crash.
 ```
 main.cpp        command-line handling
 huffman.hpp     public interface: compress / decompress
-huffman.cpp     tree, codes, bit packing, file format
+huffman.cpp     tree, codes, bit packing, threads, file format
 CMakeLists.txt  build configuration
-test.sh         round-trip and error tests
+test.sh         round-trip, chunk boundary and error tests
+bench.sh        thread scaling benchmark
 ```

@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <string>
 #include <iomanip>
+#include <thread>
+#include <cstdlib>
 
 namespace {
 
@@ -116,11 +118,82 @@ void printCompressSummary(unsigned long long inSize, unsigned long long outSize)
 
 } // namespace
 
+// Thread count: HUFF_THREADS overrides the hardware default (used by tests and benchmarks)
+static unsigned int getNumThreads() {
+    if (const char* env = std::getenv("HUFF_THREADS")) {
+        unsigned long n = std::strtoul(env, nullptr, 10);
+        if (n >= 1) return static_cast<unsigned int>(n);
+    }
+    return std::max(1u, std::thread::hardware_concurrency());
+}
+
+void countRange(const std::vector<char>& data, std::size_t begin, std::size_t end, std::array<unsigned long long, 256>& out) {
+    for (std::size_t i = begin; i < end; i++){
+        out[(unsigned char)data[i]]++;
+    }
+}
+
+void encodeChunk(std::size_t i, const std::string& inName,
+    unsigned long long originalSize, uint32_t chunkSize,
+    const std::array<std::vector<char>, 256>& table,
+    std::vector<char>& out) {
+
+    unsigned long long remaining = originalSize - i * chunkSize;
+    unsigned long long length = std::min<unsigned long long>(chunkSize, remaining);
+    std::vector<char> buf(length);
+    std::ifstream in(inName, std::ios::binary);
+    in.seekg(i * chunkSize);
+    in.read(buf.data(), length);
+
+    unsigned char buffer = 0;  // reset for every chunk
+    std::size_t bitCount = 0;  // reset for every chunk
+
+    for (unsigned long long j = 0; j < length; j++) {
+        unsigned char byte = buf[j];
+        for (char bit : table[byte]) {
+            buffer = (buffer << 1) | bit;
+            bitCount++;
+            if (bitCount == 8) {
+                out.push_back(static_cast<char>(buffer));
+                bitCount = 0;
+            }
+        }
+    }
+    if (bitCount > 0) {
+        buffer = buffer << (8 - bitCount);
+        out.push_back(static_cast<char>(buffer));
+    }                  
+    
+}
+
+bool decodeChunk(const Node* root, const std::vector<char>& chunk,
+                 unsigned long long length, std::vector<char>& out) {
+    out.reserve(length);
+    const Node* node = root;
+    unsigned long long produced = 0;
+    for (std::size_t j = 0; j < chunk.size() && produced < length; j++) {
+        unsigned char byte = static_cast<unsigned char>(chunk[j]);
+        for (std::size_t k = 0; k < 8 && produced < length; k++) {
+            int bit = (byte >> (7 - k)) & 1;
+            node = bit ? node->right : node->left;
+            if (node->left == nullptr && node->right == nullptr) {
+                out.push_back(static_cast<char>(node->byte));
+                node = root;
+                produced++;
+            }
+        }
+    }
+    return produced == length;
+}
+
 bool compress (const std::string& inName, const std::string& outName, bool verbose) {
     std::array<std::vector<char>, 256> table;
     std::vector<char> codes;
     std::array<unsigned long long, 256> counts {};
-    const uint32_t chunkSize = 4;
+    const uint32_t chunkSize = 1 << 20;
+    std::vector<std::thread> threads;
+    unsigned int numThreads = getNumThreads();
+    std::vector<std::array<unsigned long long, 256>> partial(numThreads);
 
     // Open file for reading
     std::ifstream istrm(inName, std::ios::binary);
@@ -129,11 +202,31 @@ bool compress (const std::string& inName, const std::string& outName, bool verbo
         return false;
     }
 
-    std::vector<char> block(1 << 16);
-    while (istrm.read(block.data(), block.size()) || istrm.gcount() > 0) {
-        std::streamsize n = istrm.gcount();
-        for (std::streamsize i = 0; i < n; i++) {
-            counts[static_cast<unsigned char>(block[i])]++;
+    // Counting pass: every thread reads and counts its own chunks (no barrier between chunks)
+    unsigned long long sizeFile = fileSize(inName);
+    std::size_t countChunks = (sizeFile + chunkSize - 1) / chunkSize;
+    unsigned int countWorkers = std::min<std::size_t>(numThreads, countChunks);
+    threads.reserve(numThreads);
+    for (unsigned int t = 0; t < countWorkers; t++) {
+        threads.emplace_back([&, t] {
+            std::ifstream f(inName, std::ios::binary);
+            std::vector<char> buf(chunkSize);
+            for (std::size_t i = t; i < countChunks; i += countWorkers) {
+                unsigned long long len = std::min<unsigned long long>(chunkSize, sizeFile - i * chunkSize);
+                f.seekg(i * chunkSize);
+                f.read(buf.data(), len);
+                countRange(buf, 0, len, partial[t]);
+            }
+        });
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+    threads.clear();
+
+    for (unsigned int t = 0; t < numThreads; t++) {
+        for (unsigned long long byte = 0; byte < 256; byte++) {
+            counts[byte] += partial[t][byte];
         }
     }
 
@@ -208,39 +301,23 @@ bool compress (const std::string& inName, const std::string& outName, bool verbo
         std::cout << "Total bits:  " << sum << std::endl;
     }
 
-    // Read the input again and write the bits
-    istrm.clear();
-    istrm.seekg(0);
-
-
+    // Encode the chunks in parallel (each thread opens its own input stream)
     std::size_t numChunks = (originalSize + chunkSize - 1) / chunkSize;
-    std::vector<char> data(originalSize);
-    istrm.read(data.data(), originalSize);
     std::vector<std::vector<char>> encoded(numChunks);
 
-    for (unsigned long long i = 0; i < numChunks; i ++) {
-        unsigned long long remaining = originalSize - i * chunkSize;
-        unsigned long long length = std::min<unsigned long long>(chunkSize, remaining);
-
-        unsigned char buffer = 0;  // reset for every chunk
-        std::size_t bitCount = 0;  // reset for every chunk
-
-        for (unsigned long long j = 0; j < length; j++) {
-            unsigned char byte = data[i * chunkSize + j];
-            for (char bit : table[byte]) {
-                buffer = (buffer << 1) | bit;
-                bitCount++;
-                if (bitCount == 8) {
-                    encoded[i].push_back(static_cast<char>(buffer));
-                    bitCount = 0;
-                }
+    unsigned int workers = std::min<std::size_t>(numThreads, numChunks);
+    for (unsigned int t = 0; t < workers; t++) {
+        threads.emplace_back([&, t] {
+            for (std::size_t i = t; i < numChunks; i += workers) {
+                encodeChunk(i, inName, originalSize, chunkSize, table, encoded[i]);
             }
-        }
-        if (bitCount > 0) {
-            buffer = buffer << (8 - bitCount);
-            encoded[i].push_back(static_cast<char>(buffer));
-        }
+        });
     }
+    for (auto& th : threads) {
+        th.join();
+    }
+    threads.clear();
+
     for (std::size_t i = 0; i < numChunks; i++) {
         uint32_t size = encoded[i].size();
         ostrm.write(reinterpret_cast<const char*>(&size), sizeof size);
@@ -259,6 +336,9 @@ bool compress (const std::string& inName, const std::string& outName, bool verbo
 
 bool decompress (const std::string& inName, const std::string& outName, bool verbose) {
     std::array<unsigned long long, 256> counts {};
+    std::vector<std::thread> threads;
+    unsigned int numThreads = getNumThreads();
+    
     std::ifstream in (inName, std::ifstream::binary);
     if (!in.is_open()) {
         std::cerr << "failed to open " << inName << '\n';
@@ -368,63 +448,57 @@ bool decompress (const std::string& inName, const std::string& outName, bool ver
         return false;
     }
 
-    Node* root = buildTree(counts);
-    std::vector<char> chunk;
-    std::vector<char> outBuf;
-    outBuf.reserve(1 << 16);
-    unsigned long long total = 0;
-
+    // Where each chunk's compressed bytes start in the input file
+    unsigned long long pos = static_cast<unsigned long long>(in.tellg());
+    std::vector<unsigned long long> offsets(numChunks);
     for (unsigned long long i = 0; i < numChunks; i++) {
-        unsigned long long remaining = originalSize - i * chunkSize;
-        unsigned long long length = std::min<unsigned long long>(chunkSize, remaining);
-
-        // Read the compressed bytes of this chunk
-        if (sizes[i] > inputSize) {
-            std::cerr << inName << " is truncated or corrupted\n";
-            freeTree(root);
-            return false;
-        }
-        chunk.resize(sizes[i]);
-        in.read(chunk.data(), sizes[i]);
-        if (!in) {
-            std::cerr << inName << " is truncated or corrupted\n";
-            freeTree(root);
-            return false;
-        }
-
-        // Decode it: every chunk starts at the root and stops after "length" bytes
-        Node* node = root;
-        unsigned long long produced = 0;
-        for (std::size_t j = 0; j < chunk.size() && produced < length; j++) {
-            unsigned char byte = static_cast<unsigned char>(chunk[j]);
-            for (std::size_t k = 0; k < 8 && produced < length; k++) {
-                int bit = (byte >> (7 - k)) & 1;
-                if (bit == 1) {
-                    node = node->right;
-                }
-                else {
-                    node = node->left;
-                }
-                if (node->left == nullptr && node->right == nullptr) {
-                    outBuf.push_back(static_cast<char>(node->byte));
-                    if (outBuf.size() == (1 << 16)) {
-                        ostrm.write(outBuf.data(), outBuf.size());
-                        outBuf.clear();
-                    }
-                    node = root;
-                    produced++;
-                }
-            }
-        }
-        if (produced != length) {
-            std::cerr << inName << " is truncated or corrupted\n";
-            freeTree(root);
-            return false;
-        }
-        total += produced;
+        offsets[i] = pos;
+        pos += sizes[i];
     }
-    ostrm.write(outBuf.data(), outBuf.size());
+    if (pos > inputSize) {
+        std::cerr << inName << " is truncated or corrupted\n";
+        return false;
+    }
+
+    Node* root = buildTree(counts);
+    ostrm.close();  // threads reopen the output and write their own chunks in place
+
+    unsigned int workers = std::min<unsigned long long>(numThreads, numChunks);
+    std::vector<char> ok(workers, 1);   // one flag per thread (char, not bool: no shared bits)
+    for (unsigned int t = 0; t < workers; t++) {
+        threads.emplace_back([&, t] {
+            std::ifstream fin(inName, std::ios::binary);
+            std::fstream fout(outName, std::ios::in | std::ios::out | std::ios::binary);
+            if (!fin || !fout) { ok[t] = 0; return; }
+            std::vector<char> comp;
+            std::vector<char> decoded;
+            for (unsigned long long i = t; i < numChunks; i += workers) {
+                unsigned long long remaining = originalSize - i * chunkSize;
+                unsigned long long length = std::min<unsigned long long>(chunkSize, remaining);
+                comp.resize(sizes[i]);
+                fin.seekg(offsets[i]);
+                fin.read(comp.data(), sizes[i]);
+                decoded.clear();
+                if (!fin || !decodeChunk(root, comp, length, decoded)) { ok[t] = 0; return; }
+                fout.seekp(i * chunkSize);
+                fout.write(decoded.data(), decoded.size());
+                if (!fout) { ok[t] = 0; return; }
+            }
+        });
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+    threads.clear();
     freeTree(root);
+
+    for (unsigned int t = 0; t < workers; t++) {
+        if (!ok[t]) {
+            std::cerr << inName << " is truncated or corrupted\n";
+            return false;
+        }
+    }
+    unsigned long long total = originalSize;
 
     std::cout << "restored " << total << " bytes\n";
     return true;

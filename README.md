@@ -1,16 +1,19 @@
 # Huffman Compressor
 
+[![CI](https://github.com/nikoslaz/huffman-compressor/actions/workflows/ci.yml/badge.svg)](https://github.com/nikoslaz/huffman-compressor/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
 A command-line file compressor and decompressor written in C++17, using
 [Huffman coding](https://en.wikipedia.org/wiki/Huffman_coding). It works on any
 file (text, source code, binaries), restores it byte for byte, and has no
 dependencies besides the standard library.
 
 ```
-$ ./huff c python_source.txt py.huff
-49649948 -> 29653768 bytes (40.3% saved)
+$ ./huff c python_stdlib.py py.huff
+11398516 -> 6697422 bytes (41.2% saved)
 
-$ ./huff d py.huff py_restored.txt
-restored 49649948 bytes
+$ ./huff d py.huff py_restored.py
+restored 11398516 bytes
 ```
 
 ## Build
@@ -18,9 +21,9 @@ restored 49649948 bytes
 You need a C++17 compiler and CMake 3.16 or newer (macOS or Linux).
 
 ```bash
-mkdir build && cd build
-cmake ..
-make
+cmake -S . -B build
+cmake --build build
+ctest --test-dir build --output-on-failure   # or ./test.sh
 ```
 
 The build is optimized (`Release`) by default.
@@ -78,6 +81,9 @@ Example for `aaaabbc` (counts `a=4, b=2, c=1`):
 | Chunk index | 4 bytes per chunk | the compressed size of every chunk |
 | Data | rest | the chunks, one after the other |
 
+All numbers are stored **little-endian**, whatever the byte order of the machine, so a file
+compressed on one system can be decompressed on any other. `test.sh` checks the exact header bytes.
+
 Every chunk starts at the root of the tree and its last byte is padded with
 zeros, so chunks do not depend on each other. That is what lets them be encoded
 and decoded in parallel: the index tells each thread where its chunks start.
@@ -104,23 +110,20 @@ or with 8 threads gives byte-identical files.
 
 ## Results
 
-Compression ratios, measured with the earlier single-threaded `HUF1` format on a
-Linux ARM64 virtual machine (4 cores, g++ 11.4, `-O3`). The current `HUF2` format
-adds 4 bytes to the header plus 4 bytes per MiB of data, so sizes differ by a few
-bytes (an empty file is now 18 bytes and a 1-byte file 27). Every file was
-decompressed and compared with the original (`cmp`): all identical. `gzip -6` is
-shown only for context.
+Compression ratios of the current format, measured on a 2-core Linux x86-64 VM (g++ 13.3, `-O3`).
+Every file was decompressed and compared with the original (`cmp`): all identical. `gzip -6` is shown
+only for context.
 
 | File | Original | Huffman | Saved | gzip -6 saved |
 |---|---:|---:|---:|---:|
-| English-like text (synthetic, 100 MB) | 104,958,273 | 60,348,337 | **42.5%** | 64.8% |
-| Python source code (50 MB) | 49,649,948 | 29,653,768 | **40.3%** | 78.0% |
-| GNU GPL v3 text | 35,147 | 20,950 | **40.4%** | 65.5% |
-| Executable file | 129,832 | 101,809 | **21.6%** | 53.5% |
-| Random data (1 MB) | 1,000,000 | 1,002,318 | -0.2% | 0.0% |
-| 10 MB of zeros | 10,000,000 | 23 | **99.9998%** | 99.9% |
-| Empty file | 0 | 14 | n/a | n/a |
-| 1 byte | 1 | 23 | -2200% | -2000% |
+| English-like text (synthetic, 100 MB) | 100,000,000 | 59,715,728 | **40.3%** | 63.3% |
+| Python 3.11 standard library source (all `.py` files) | 11,398,516 | 6,697,422 | **41.2%** | 77.0% |
+| GNU GPL v3 text | 35,149 | 20,958 | **40.4%** | 65.5% |
+| Executable file (`/bin/ls`) | 142,312 | 108,242 | **23.9%** | 56.5% |
+| Random data (1 MB) | 1,000,000 | 1,002,326 | -0.2% | 0.0% |
+| 10 MB of zeros | 10,000,000 | 27 | **99.9997%** | 99.9% |
+| Empty file | 0 | 18 | n/a | n/a |
+| 1 byte | 1 | 27 | -2600% | -2400% |
 
 ### Speed and threads
 
@@ -144,15 +147,16 @@ How to read these numbers:
 
 - Text and source code shrink to about 60% of the original size. Random data
   can't be compressed, so it grows by the size of the header.
-- Very small files grow, because the header (14 bytes + 9 per distinct byte,
-  up to 2,318 bytes) is bigger than the data.
+- Very small files grow, because the header (18 bytes + 9 per distinct byte, up to
+  2,322 bytes, plus 4 bytes per MiB of data) is bigger than the data.
 - `gzip` compresses much better because Huffman coding alone only uses how
   often each byte appears; it does not find repeated phrases. `gzip` combines
   Huffman coding with LZ77 matching.
 
-To reproduce: `time ./build/huff c file out.huff`, `time ./build/huff d out.huff back`,
-and `cmp file back`. The synthetic text is 100 MB of words picked at random from
-5,000 random words with a Zipf-like frequency distribution.
+To reproduce: `./build/huff c file out.huff`, `./build/huff d out.huff back` and
+`cmp file back`. The synthetic text comes from `python3 bench/make_text.py 100 1`: words
+picked from 5,000 random words with a Zipf-like frequency distribution. The Python source is
+`find /usr/lib/python3.11 -name '*.py' | sort | xargs cat`.
 
 ## Design notes
 
@@ -166,8 +170,10 @@ and `cmp file back`. The synthetic text is 100 MB of words picked at random from
 - **Chunked I/O.** The input is read in 1 MiB chunks instead of byte by byte,
   and each thread works on whole chunks. Memory use is about one chunk per thread
   plus the compressed output.
-- **No memory leaks.** The tree is freed after use. The tests were also run with
-  AddressSanitizer and UndefinedBehaviorSanitizer.
+- **Portable files.** Header numbers are written and read byte by byte in little-endian
+  order, instead of copying the machine's memory, so the format does not depend on the CPU.
+- **No memory leaks or data races.** The tree is freed after use. CI runs the whole test suite
+  under AddressSanitizer + UndefinedBehaviorSanitizer and under ThreadSanitizer.
 - **Clear structure.** `huffman.hpp` only exposes `compress` and `decompress`;
   everything else is private to `huffman.cpp`.
 
@@ -181,8 +187,10 @@ Compresses and decompresses a set of files (empty, 1 byte, one distinct byte,
 two distinct bytes, small text, random data, zeros, all 256 byte values, a source
 file) and checks that each one is restored exactly. It also covers files right
 around the 1 MiB chunk boundary (one byte less, exact, one byte more, several
-chunks), checks that compressing twice gives identical output, and checks that
-error cases (missing files, non-`.huff` input, truncated input) don't crash.
+chunks), checks that compressing twice gives identical output, checks the exact
+header bytes against the documented format, and checks that every error case
+(missing files, non-`.huff` input, truncated input, a chunk size of 0, bad
+arguments) exits cleanly with code 1. `ctest` runs the same script.
 
 To test a specific number of threads, set the variable:
 
@@ -192,8 +200,8 @@ HUFF_THREADS=3 ./test.sh
 HUFF_THREADS=16 ./test.sh
 ```
 
-The tests also passed with a ThreadSanitizer build (`-fsanitize=thread`), which
-reported no data races.
+CI runs the tests on Linux and macOS, with 1, 3, 16 and the default number of
+threads, and again under AddressSanitizer + UBSan and ThreadSanitizer (4 threads).
 
 ## Benchmark
 
@@ -217,17 +225,20 @@ thread count.
   serial parts and the disk set the limit. Tested up to 500 MiB.
 - **Chunks cost a little space.** Each 1 MiB chunk is padded to a whole byte and
   has a 4-byte index entry. Very small chunks would waste more.
-- **Byte order.** Numbers in the header are written in the machine's native byte
-  order (little-endian on x86-64 and ARM), so files from a big-endian machine
-  would not be readable.
 
 ## Project layout
 
 ```
-main.cpp        command-line handling
-huffman.hpp     public interface: compress / decompress
-huffman.cpp     tree, codes, bit packing, threads, file format
-CMakeLists.txt  build configuration
-test.sh         round-trip, chunk boundary and error tests
-bench.sh        thread scaling benchmark
+main.cpp            command-line handling
+huffman.hpp         public interface: compress / decompress
+huffman.cpp         tree, codes, bit packing, threads, file format
+CMakeLists.txt      build configuration (also registers test.sh with ctest)
+test.sh             round-trip, chunk boundary, file format and error tests
+bench.sh            thread scaling benchmark
+bench/make_text.py  synthetic English-like text for the compression table
+.github/workflows/  CI: Linux and macOS, sanitizers
 ```
+
+## License
+
+MIT, see [LICENSE](LICENSE).

@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-Werror"
+          cmake --build build
+      - name: Test (default threads)
+        run: ctest --test-dir build --output-on-failure
+      - name: Test with 1, 3 and 16 threads
+        run: |
+          for t in 1 3 16; do
+            echo "== HUFF_THREADS=$t"
+            HUFF_THREADS=$t ./test.sh | tail -1
+            HUFF_THREADS=$t ./test.sh > /dev/null
+          done
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: AddressSanitizer + UndefinedBehaviorSanitizer
+        run: |
+          cmake -S . -B build_asan -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+          cmake --build build_asan -j
+          HUFF=build_asan/huff HUFF_THREADS=4 ./test.sh
+      # ThreadSanitizer does not support the high ASLR entropy of recent Ubuntu kernels
+      - name: Lower ASLR entropy for TSan
+        run: sudo sysctl vm.mmap_rnd_bits=28
+      - name: ThreadSanitizer
+        env:
+          TSAN_OPTIONS: halt_on_error=1
+        run: |
+          cmake -S . -B build_tsan -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=thread -O1"
+          cmake --build build_tsan -j
+          HUFF=build_tsan/huff HUFF_THREADS=4 ./test.sh

@@ -14,6 +14,27 @@
 
 namespace {
 
+// Numbers in the file are stored little-endian, whatever the byte order of the machine,
+// so a .huff file written on one system can be read on any other.
+template <typename T>
+void writeLE(std::ostream& out, T value) {
+    unsigned char bytes[sizeof(T)];
+    for (std::size_t i = 0; i < sizeof(T); i++) {
+        bytes[i] = static_cast<unsigned char>(value >> (8 * i));
+    }
+    out.write(reinterpret_cast<const char*>(bytes), sizeof bytes);
+}
+
+template <typename T>
+void readLE(std::istream& in, T& value) {
+    unsigned char bytes[sizeof(T)] = {};
+    in.read(reinterpret_cast<char*>(bytes), sizeof bytes);
+    value = 0;
+    for (std::size_t i = 0; i < sizeof(T); i++) {
+        value |= static_cast<T>(static_cast<T>(bytes[i]) << (8 * i));
+    }
+}
+
 struct Node {
     unsigned char byte;
     unsigned long long freq;
@@ -254,14 +275,13 @@ bool compress (const std::string& inName, const std::string& outName, bool verbo
 
     // Write header
     ostrm.write("HUF2", 4);
-    ostrm.write(reinterpret_cast<const char*>(&originalSize), sizeof originalSize);
-    ostrm.write(reinterpret_cast<const char*>(&chunkSize), sizeof chunkSize);
-    ostrm.write(reinterpret_cast<const char*>(&usedBytes), sizeof usedBytes);
+    writeLE<uint64_t>(ostrm, originalSize);
+    writeLE<uint32_t>(ostrm, chunkSize);
+    writeLE<uint16_t>(ostrm, usedBytes);
     for (int i = 0; i < 256; i++) {
         if (counts[i] > 0) {
-            unsigned char b = i;
-            ostrm.write(reinterpret_cast<const char*>(&b), sizeof b);
-            ostrm.write(reinterpret_cast<const char*>(&counts[i]), sizeof counts[i]);
+            writeLE<uint8_t>(ostrm, static_cast<uint8_t>(i));
+            writeLE<uint64_t>(ostrm, counts[i]);
         }
     }
 
@@ -319,8 +339,7 @@ bool compress (const std::string& inName, const std::string& outName, bool verbo
     threads.clear();
 
     for (std::size_t i = 0; i < numChunks; i++) {
-        uint32_t size = encoded[i].size();
-        ostrm.write(reinterpret_cast<const char*>(&size), sizeof size);
+        writeLE<uint32_t>(ostrm, static_cast<uint32_t>(encoded[i].size()));
     }
     for (std::size_t i = 0; i < numChunks; i++) {
         ostrm.write(encoded[i].data(), encoded[i].size());
@@ -356,20 +375,20 @@ bool decompress (const std::string& inName, const std::string& outName, bool ver
     unsigned long long originalSize = 0;
     uint16_t usedBytes = 0;
     uint32_t chunkSize = 0;
-    in.read(reinterpret_cast<char*>(&originalSize), sizeof originalSize);
-    in.read(reinterpret_cast<char*>(&chunkSize), sizeof chunkSize);
-    in.read(reinterpret_cast<char*>(&usedBytes), sizeof usedBytes);
+    readLE(in, originalSize);
+    readLE(in, chunkSize);
+    readLE(in, usedBytes);
     if (!in || usedBytes > 256) {
         std::cerr << inName << " is not a valid .huff file\n";
         return false; 
     }
 
     for (size_t i = 0; i < usedBytes; i++) {
-        unsigned char b;
-        in.read(reinterpret_cast<char*>(&b), sizeof b);
+        uint8_t b = 0;
+        readLE(in, b);
 
         unsigned long long count = 0;
-        in.read(reinterpret_cast<char*>(&count), sizeof count);
+        readLE(in, count);
 
         counts[b] = count;
     }
@@ -442,7 +461,9 @@ bool decompress (const std::string& inName, const std::string& outName, bool ver
         return false;
     }
     std::vector<uint32_t> sizes(numChunks);
-    in.read(reinterpret_cast<char*>(sizes.data()), numChunks * sizeof(uint32_t));
+    for (auto& size : sizes) {
+        readLE(in, size);
+    }
     if (!in) {
         std::cerr << inName << " is truncated or corrupted\n";
         return false;

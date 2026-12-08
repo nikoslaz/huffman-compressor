@@ -1,6 +1,6 @@
 #!/bin/bash
 cd "$(dirname "$0")"
-H=./build/huff
+H=${HUFF:-./build/huff}   # override with HUFF=/path/to/huff
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 
@@ -56,16 +56,38 @@ else
   echo "FAIL deterministic output"; fail=$((fail + 1))
 fi
 
-echo "--- error cases (must not crash, expect rc=1; rc>=128 means crash):"
-$H c nope.txt $T/x.huff;   echo "missing input rc=$?"
-$H d nope.huff $T/x.out;   echo "missing .huff rc=$?"
-$H d huffman.cpp $T/x.out; echo "not a .huff rc=$?"
-head -c 20 $T/big_text.huff 2>/dev/null > /dev/null
+# ---- file format: the header must be exactly as documented (numbers little-endian)
+# "ab": magic, size 2, chunk size 1 MiB, 2 distinct bytes, 'a' x1, 'b' x1, index with one chunk
+$H c $T/two_bytes.txt $T/fmt.huff > /dev/null 2>&1
+expected="48554632 0200000000000000 00001000 0200 61 0100000000000000 62 0100000000000000 01000000"
+actual=$(head -c 40 $T/fmt.huff | od -An -tx1 -v | tr -d ' \n')
+if [[ $actual == "$(echo $expected | tr -d ' ')" ]]; then
+  echo "OK   header layout matches the documented format"; pass=$((pass + 1))
+else
+  echo "FAIL header layout: $actual"; fail=$((fail + 1))
+fi
+
+# ---- error cases: must fail cleanly with exit code 1 (>= 128 would mean a crash)
+expect_error() {
+  local what=$1; shift
+  "$@" > /dev/null 2>&1; local rc=$?
+  if [[ $rc -eq 1 ]]; then
+    echo "OK   $what (rc=1)"; pass=$((pass + 1))
+  else
+    echo "FAIL $what (rc=$rc)"; fail=$((fail + 1))
+  fi
+}
 $H c $T/big_text.txt $T/trunc.huff > /dev/null 2>&1
 head -c 1000 $T/trunc.huff > $T/trunc_cut.huff
-$H d $T/trunc_cut.huff $T/x.out; echo "truncated .huff rc=$?"
-$H;                        echo "no arguments rc=$?"
-$H x a b;                  echo "bad mode rc=$?"
+# a complete header for "ab" that claims a chunk size of 0
+printf 'HUF2\002\0\0\0\0\0\0\0\0\0\0\0\002\0a\001\0\0\0\0\0\0\0b\001\0\0\0\0\0\0\0' > $T/zero_chunk.huff
+expect_error "missing input"      $H c nope.txt $T/x.huff
+expect_error "missing .huff"      $H d nope.huff $T/x.out
+expect_error "not a .huff file"   $H d huffman.cpp $T/x.out
+expect_error "truncated .huff"    $H d $T/trunc_cut.huff $T/x.out
+expect_error "chunk size 0"       $H d $T/zero_chunk.huff $T/x.out
+expect_error "no arguments"       $H
+expect_error "bad mode"           $H x a b
 
 echo "--- $pass passed, $fail failed"
 [[ $fail -eq 0 ]]
